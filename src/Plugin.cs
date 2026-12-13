@@ -11,7 +11,7 @@ using UnityEngine.InputSystem.Controls;
 
 namespace MoonAutoSweep
 {
-    [BepInPlugin("cooper.moon.autosweep", "Moon Auto Sweep", "0.23.1")]
+    [BepInPlugin("cooper.moon.autosweep", "Moon Auto Sweep", "0.24.1")]
     public class Plugin : BasePlugin
     {
         internal static ManualLogSource LogS;
@@ -19,13 +19,13 @@ namespace MoonAutoSweep
         public override void Load()
         {
             LogS = Log;
-            LogS.LogInfo("Moon Auto Sweep 0.23.1 loading");
+            LogS.LogInfo("Moon Auto Sweep 0.24.1 loading");
             var go = new GameObject("MoonAutoSweep");
             GameObject.DontDestroyOnLoad(go);
             try { ClassInjector.RegisterTypeInIl2Cpp<AutoSweeper>(); }
             catch (Exception e) { LogS.LogError("ClassInjector: " + e); }
             go.AddComponent<AutoSweeper>();
-            LogS.LogInfo("Moon Auto Sweep 0.23.1 loaded");
+            LogS.LogInfo("Moon Auto Sweep 0.24.1 loaded");
         }
     }
 
@@ -63,7 +63,8 @@ namespace MoonAutoSweep
         private Vector3 _lastDbgPos;
         private int _frame;
 
-        private string _hudStatus = "AutoSweep [F8]: OFF  |  F7: 寻90%满灰大区  |  F9: 卸灰返程";
+        private const string IdleHudText = "AutoSweep [F8]: OFF (F8续扫 / Shift+F8重开)  |  F7: 寻115m满灰大区  |  F9: 卸灰返程";
+        private string _hudStatus = IdleHudText;
         private GUIStyle _hudStyle;
         private GUIStyle _hudBgStyle;
         private const bool AutoTestTrip = false;
@@ -84,6 +85,7 @@ namespace MoonAutoSweep
 
         private void OnDisable()
         {
+            _vehicle?.SaveSpiralCheckpoint(force: true);
             _running = false;
             SweepController.ReleaseControls(_walker, _brush, L);
             VehicleController.ReleaseControls(ActiveVehicle);
@@ -91,6 +93,7 @@ namespace MoonAutoSweep
 
         private void OnDestroy()
         {
+            _vehicle?.SaveSpiralCheckpoint(force: true);
             _running = false;
             SweepController.ReleaseControls(_walker, _brush, L);
             VehicleController.ReleaseControls(ActiveVehicle);
@@ -245,13 +248,14 @@ namespace MoonAutoSweep
             {
                 if (_running)
                 {
+                    _vehicle?.SaveSpiralCheckpoint(force: true);
                     _running = false;
                     _tripActive = false;
                     _vehTripActive = false;
                     _delivery.Reset();
                     SweepController.ReleaseControls(_walker, _brush, L);
                     VehicleController.ReleaseControls(ActiveVehicle);
-                    _hudStatus = "AutoSweep [F8]: OFF  |  F7: 寻90%满灰大区  |  F9: 卸灰返程";
+                    _hudStatus = IdleHudText;
                     L.LogInfo("auto-run=False (F8)");
                 }
                 else
@@ -268,17 +272,30 @@ namespace MoonAutoSweep
                     var veh = ActiveVehicle;
                     _wasMounted = veh != null;
                     Vector3 startPos = veh != null ? veh.transform.position : _walker.transform.position;
-                    _vehicle.SetStartAnchor(startPos);
-                    _sweep.SetStartAnchor(startPos);
+                    bool forceFresh = (kb.leftShiftKey != null && kb.leftShiftKey.isPressed) || (kb.rightShiftKey != null && kb.rightShiftKey.isPressed);
                     if (veh != null)
                     {
-                        _vehicle.EnsurePlan(_world, veh, keepExistingIfClose: false);
+                        if (!forceFresh && _vehicle.TryResumeSpiralCheckpoint(_world, veh))
+                        {
+                            L.LogInfo("auto-run=True (F8 resume)");
+                        }
+                        else
+                        {
+                            _vehicle.SetStartAnchor(startPos);
+                            _vehicle.EnsurePlan(_world, veh, keepExistingIfClose: false);
+                            L.LogInfo($"auto-run=True (F8 fresh) anchor=({startPos.x:F1},{startPos.y:F1},{startPos.z:F1})");
+                        }
                     }
-                    else if (!DeliveryController.ShouldEnter(_inventory, _canister))
+                    else
                     {
-                        _sweep.EnsurePlan(_world, _walker, _brush, _inventory, keepExistingIfClose: false);
+                        _vehicle.SetStartAnchor(startPos);
+                        _sweep.SetStartAnchor(startPos);
+                        if (!DeliveryController.ShouldEnter(_inventory, _canister))
+                        {
+                            _sweep.EnsurePlan(_world, _walker, _brush, _inventory, keepExistingIfClose: false);
+                        }
+                        L.LogInfo($"auto-run=True (F8) anchor=({startPos.x:F1},{startPos.y:F1},{startPos.z:F1})");
                     }
-                    L.LogInfo($"auto-run=True (F8) anchor=({startPos.x:F1},{startPos.y:F1},{startPos.z:F1})");
                 }
             }
 
@@ -543,7 +560,7 @@ namespace MoonAutoSweep
                 _sweep.ResetPlan();
                 _vehicle.ResetPlan();
                 _wasMounted = false;
-                _hudStatus = _running ? "AutoSweep [F8]: ON" : "AutoSweep [F8]: OFF  |  F7: 寻90%满灰大区  |  F9: 卸灰返程";
+                _hudStatus = _running ? "AutoSweep [F8]: ON" : IdleHudText;
             }
 
             var walkers = UnityEngine.Object.FindObjectsOfType<MoonWalker>();
@@ -691,8 +708,13 @@ namespace MoonAutoSweep
         {
             if (!_hudStatus.StartsWith("AutoSweep [F8]: PAUSED"))
             {
-                _hudStatus = "AutoSweep [F8]: OFF  |  F7: 寻90%满灰大区  |  F9: 卸灰返程";
+                _hudStatus = IdleHudText;
             }
+        }
+
+        private void OnApplicationQuit()
+        {
+            _vehicle?.SaveSpiralCheckpoint(force: true);
         }
 
         private void UpdateActiveHud()

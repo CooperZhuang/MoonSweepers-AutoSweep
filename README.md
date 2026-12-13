@@ -8,12 +8,13 @@ It sweeps hexes automatically, packs and delivers dust, and can drive the sweepe
 
 ## Features
 
-- **F8** — start / stop. The spot where you press F8 (or the vehicle's position) becomes the anchor; the planner expands hex by hex around it.
+- **F8** — start / stop. The spot where you press F8 (or the vehicle's position) becomes the anchor; the planner expands hex by hex around it. When mounted, a second F8 resumes the saved spiral checkpoint.
+- **Shift + F8** — ignore the checkpoint and start a fresh area from the current position.
 - **Hex-first sweeping** — finishes the current hex before moving on, planning rings and lanes inside it.
 - **Belt avoidance** — hexes crossed by conveyor belts are skipped when picking the next target; the hex you anchored on with F8 is always kept.
 - **F9** — on foot: walk to the nearest dust station, dump carried dust and capsules, walk back to the saved spot.
   In a vehicle: drive to the nearest garage unload point via the vehicle nav mesh, unload, drive back, then resume the lane plan.
-- **F7** — abandon the current area and re-anchor to a more open spot (vehicle: jump to the best open spiral start).
+- **F7** — abandon the current area and re-anchor to a more open spot; while mounted it scans a 115 m radius for the densest open dust region.
 - **F12** — write diagnostics (hex, region progress, tool metrics, belts, stations) to `BepInEx/LogOutput.log`.
 - **HUD** — current hex, pass, load and delivery distance in the top-left corner.
 
@@ -44,7 +45,7 @@ Copy `MoonAutoSweep.dll` to:
 <GameDir>\BepInEx\plugins\MoonAutoSweep\MoonAutoSweep.dll
 ```
 
-Then launch the game. `BepInEx/LogOutput.log` should contain `Chainloader startup complete` and `Loading [Moon Auto Sweep 0.23.1]`.
+Then launch the game. `BepInEx/LogOutput.log` should contain `Chainloader startup complete` and `Loading [Moon Auto Sweep 0.24.1]`.
 
 ## How it works
 

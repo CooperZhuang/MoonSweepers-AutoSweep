@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using BepInEx.Logging;
 using MoonCleaners;
 using UnityEngine;
@@ -44,6 +46,10 @@ namespace MoonAutoSweep
         private float _spiralBeltRefreshAt;
         private float _spiralProgressAt;
         private float _spiralBestProgressRad;
+        private static readonly string CheckpointPath = Path.Combine(BepInEx.Paths.ConfigPath, "MoonAutoSweep_spiral.txt");
+        private float _nextCheckpointSaveAt;
+        private float _lastSavedProgressRad = -1f;
+        private float _nextCrestLogAt;
 
         private readonly HashSet<int> _spiralVisitedRegions = new HashSet<int>();
         private readonly List<Vector3> _airborneMissedSpots = new List<Vector3>();
@@ -250,12 +256,12 @@ namespace MoonAutoSweep
             _navPath.Clear();
             _navIndex = 0;
 
-            if (PickBestOpenSpiralCenter(world, veh.transform.position, out Vector3 bestCenter, out int openCount, out int totalCount, out float dirtyRatio))
+            if (PickBestOpenSpiralCenter(world, veh.transform.position, GetTargetMegaRings(veh), out Vector3 bestCenter, out int openCount, out int totalCount, out float dirtyRatio, out int chosenRings))
             {
                 SetStartAnchor(bestCenter);
                 _anchorLabel = "F7";
                 StartSpiral(world, veh);
-                _log.LogInfo($"F7 jump to 90%+ dirty open zone: pos=({bestCenter.x:F1},{bestCenter.z:F1}) openDirty={openCount}/{totalCount} ({dirtyRatio * 100f:F0}%) dist={Vector3.Distance(veh.transform.position, bestCenter):F1}m");
+                _log.LogInfo($"F7 jump to 90%+ dirty open zone: pos=({bestCenter.x:F1},{bestCenter.z:F1}) rings={chosenRings} openDirty={openCount}/{totalCount} ({dirtyRatio * 100f:F0}%) dist={Vector3.Distance(veh.transform.position, bestCenter):F1}m");
                 return true;
             }
 
@@ -368,12 +374,12 @@ namespace MoonAutoSweep
             _spiralBeltRefreshAt = Time.unscaledTime + 20.0f;
 
             int localDirty = fromF7 ? 1 : CountLocalDirtyOpenHexes(world, _startAnchorPos, _spiralBeltRegions);
-            if (!fromF7 && localDirty == 0 && PickBestOpenSpiralCenter(world, vehPos, out Vector3 bestCenter, out int openCount, out int totalCount, out float dirtyRatio))
+            if (!fromF7 && localDirty == 0 && PickBestOpenSpiralCenter(world, vehPos, GetTargetMegaRings(veh), out Vector3 bestCenter, out int openCount, out int totalCount, out float dirtyRatio, out int chosenRings))
             {
                 SetStartAnchor(bestCenter);
                 _anchorLabel = "Auto";
                 _spiralBeltRegions = BuildExpandedBeltRegions(world, _startAnchorPos, keepAnchorHex: false);
-                _log.LogInfo($"F8 area clean/blocked (localDirty=0), auto-selected open dirty center pos=({bestCenter.x:F1},{bestCenter.z:F1}) openDirty={openCount}/{totalCount} ({dirtyRatio * 100f:F0}%)");
+                _log.LogInfo($"F8 area clean/blocked (localDirty=0), auto-selected open dirty center pos=({bestCenter.x:F1},{bestCenter.z:F1}) rings={chosenRings} openDirty={openCount}/{totalCount} ({dirtyRatio * 100f:F0}%)");
             }
 
             _spiralCenterDir = (_startAnchorPos - centre).normalized;
@@ -473,6 +479,185 @@ namespace MoonAutoSweep
             catch { }
 
             _log.LogInfo($"Built vehicle outward spiral at anchor={_anchorLabel} r0={_spiralR0:F1}m step={_spiralRowStep:F2}m (2% overlap) cleanW={w:F2}m skipBeltHex={_spiralBeltRegions.Count} localDirty={localDirty}");
+            SaveSpiralCheckpoint(force: true);
+        }
+
+        public void SaveSpiralCheckpoint(bool force = false)
+        {
+            if (!_spiralInitialized) return;
+            float now = Time.unscaledTime;
+            if (!force && (now < _nextCheckpointSaveAt || Mathf.Abs(_spiralProgressRad - _lastSavedProgressRad) < 0.05f))
+                return;
+
+            try
+            {
+                string dir = Path.GetDirectoryName(CheckpointPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+                var ic = CultureInfo.InvariantCulture;
+                string F3(Vector3 v) => string.Create(ic, $"{v.x:G9},{v.y:G9},{v.z:G9}");
+                string[] lines =
+                {
+                    "active=1",
+                    $"anchorLabel={_anchorLabel}",
+                    $"anchorPos={F3(_startAnchorPos)}",
+                    $"centerDir={F3(_spiralCenterDir)}",
+                    $"e1={F3(_spiralE1)}",
+                    $"e2={F3(_spiralE2)}",
+                    string.Create(ic, $"sphereRadius={_spiralSphereRadius:G9}"),
+                    string.Create(ic, $"r0={_spiralR0:G9}"),
+                    string.Create(ic, $"rowStep={_spiralRowStep:G9}"),
+                    string.Create(ic, $"startAngle={_spiralStartAngle:G9}"),
+                    string.Create(ic, $"progressRad={_spiralProgressRad:G9}"),
+                    string.Create(ic, $"dirSign={_spiralDirSign:G9}"),
+                    string.Create(ic, $"lastPlanWidth={_lastPlanWidth:G9}")
+                };
+                File.WriteAllLines(CheckpointPath, lines);
+                _lastSavedProgressRad = _spiralProgressRad;
+                _nextCheckpointSaveAt = now + 5.0f;
+            }
+            catch { }
+        }
+
+        public bool TryResumeSpiralCheckpoint(MoonWorld world, MoonPrototypeVehicle veh)
+        {
+            if (world == null || veh == null) return false;
+            Vector3 vehPos = veh.transform.position;
+            float now = Time.unscaledTime;
+
+            if (_spiralInitialized)
+            {
+                float maxRange = Mathf.Max(500f, _spiralCurrentR + 250f);
+                if (Vector3.Distance(vehPos, _startAnchorPos) <= maxRange)
+                {
+                    _unloading = false;
+                    Boosting = false;
+                    _stuckCheckPos = vehPos;
+                    _stuckCheckAt = now + 1.5f;
+                    _spiralProgressAt = now;
+                    _navPath.Clear();
+                    _navIndex = 0;
+                    _consecutiveReverses = 0;
+                    _log.LogInfo($"Resumed in-memory spiral: anchor={_anchorLabel} R={_spiralCurrentR:F1}m L{_spiralLoopCount} progress={_spiralProgressRad:F2}rad");
+                    return true;
+                }
+                return false;
+            }
+
+            if (!File.Exists(CheckpointPath)) return false;
+
+            try
+            {
+                var ic = CultureInfo.InvariantCulture;
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string rawLine in File.ReadAllLines(CheckpointPath))
+                {
+                    if (string.IsNullOrWhiteSpace(rawLine)) continue;
+                    int eq = rawLine.IndexOf('=');
+                    if (eq <= 0) continue;
+                    map[rawLine.Substring(0, eq).Trim()] = rawLine.Substring(eq + 1).Trim();
+                }
+
+                if (!map.TryGetValue("active", out string act) || act != "1") return false;
+
+                bool ParseV3(string key, out Vector3 v)
+                {
+                    v = Vector3.zero;
+                    if (!map.TryGetValue(key, out string s)) return false;
+                    string[] p = s.Split(',');
+                    if (p.Length != 3) return false;
+                    return float.TryParse(p[0], NumberStyles.Float, ic, out v.x)
+                        && float.TryParse(p[1], NumberStyles.Float, ic, out v.y)
+                        && float.TryParse(p[2], NumberStyles.Float, ic, out v.z);
+                }
+
+                bool ParseF(string key, out float f)
+                {
+                    f = 0f;
+                    return map.TryGetValue(key, out string s) && float.TryParse(s, NumberStyles.Float, ic, out f);
+                }
+
+                if (!ParseV3("anchorPos", out Vector3 anchorPos) ||
+                    !ParseV3("centerDir", out Vector3 centerDir) ||
+                    !ParseV3("e1", out Vector3 e1) ||
+                    !ParseV3("e2", out Vector3 e2) ||
+                    !ParseF("sphereRadius", out float sphereRadius) ||
+                    !ParseF("r0", out float r0) ||
+                    !ParseF("rowStep", out float rowStep) ||
+                    !ParseF("startAngle", out float startAngle) ||
+                    !ParseF("progressRad", out float progressRad) ||
+                    !ParseF("dirSign", out float dirSign))
+                {
+                    return false;
+                }
+
+                if (centerDir.sqrMagnitude < 0.1f || e1.sqrMagnitude < 0.1f || e2.sqrMagnitude < 0.1f ||
+                    sphereRadius <= 100f || r0 <= 1f || rowStep <= 0.2f || progressRad < 0f)
+                {
+                    return false;
+                }
+
+                float b = rowStep / (2f * Mathf.PI);
+                float currentR = r0 + b * progressRad;
+                if (Vector3.Distance(vehPos, anchorPos) > Mathf.Max(500f, currentR + 250f))
+                {
+                    return false;
+                }
+
+                float savedWidth = _lastPlanWidth;
+                if (ParseF("lastPlanWidth", out float pw) && pw > 0.2f) savedWidth = pw;
+                try { if (veh.CleaningWidth > 0.2f) savedWidth = veh.CleaningWidth; } catch { }
+
+                _anchorLabel = map.TryGetValue("anchorLabel", out string lbl) && !string.IsNullOrEmpty(lbl) ? lbl : "F8";
+                _startAnchorPos = anchorPos;
+                _hasStartAnchor = true;
+                _spiralCenterDir = centerDir.normalized;
+                _spiralE1 = e1.normalized;
+                _spiralE2 = e2.normalized;
+                _spiralSphereRadius = sphereRadius;
+                _spiralR0 = r0;
+                _lastPlanWidth = savedWidth;
+                _spiralRowStep = GetSpiralRowStep(savedWidth);
+                _spiralStartAngle = startAngle;
+                _spiralProgressRad = progressRad;
+                _spiralBestProgressRad = progressRad;
+                _spiralDirSign = dirSign >= 0f ? 1f : -1f;
+                _spiralEntered = true;
+
+                float bCur = _spiralRowStep / (2f * Mathf.PI);
+                _spiralCurrentR = _spiralR0 + bCur * _spiralProgressRad;
+                _spiralLoopCount = Mathf.FloorToInt(_spiralProgressRad / (2f * Mathf.PI)) + 1;
+                _baseRingDepth = _spiralLoopCount;
+
+                _spiralBeltRegions = BuildExpandedBeltRegions(world, _startAnchorPos, keepAnchorHex: _anchorLabel != "F7");
+                _spiralBeltRefreshAt = now + 20.0f;
+                _spiralVisitedRegions.Clear();
+                _airborneMissedSpots.Clear();
+                _mopLanes.Clear();
+                _mopLaneIndex = 0;
+                _findNewOpenCenterAfterUnload = false;
+                _mode = VehMode.Spiral;
+                _spiralInitialized = true;
+                _unloading = false;
+                Boosting = false;
+                _needReplan = false;
+                _navPath.Clear();
+                _navIndex = 0;
+                _consecutiveReverses = 0;
+                _spiralProgressAt = now;
+                _stuckCheckPos = vehPos;
+                _stuckCheckAt = now + 1.5f;
+                _lastSavedProgressRad = _spiralProgressRad;
+
+                Vector3 targetPt = SpiralWorldPos(world, _spiralCurrentR, _spiralStartAngle + _spiralDirSign * _spiralProgressRad, out _, out _);
+                float distToPt = Vector3.Distance(vehPos, targetPt);
+                _log.LogInfo($"Resumed disk spiral checkpoint: anchor={_anchorLabel} R={_spiralCurrentR:F1}m L{_spiralLoopCount} progress={_spiralProgressRad:F2}rad dist={distToPt:F1}m");
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public void Tick(MoonWorld world, MoonWalker walker, MoonPrototypeVehicle veh, MoonDustInventory inventory, float dt)
@@ -586,6 +771,7 @@ namespace MoonAutoSweep
 
         private void BeginUnload(MoonWorld world, MoonPrototypeVehicle veh)
         {
+            SaveSpiralCheckpoint(force: true);
             _unloading = true;
             _unloadGarageId = -1;
             _unloadGarage = null;
@@ -955,12 +1141,12 @@ namespace MoonAutoSweep
             if (_findNewOpenCenterAfterUnload)
             {
                 _findNewOpenCenterAfterUnload = false;
-                if (PickBestOpenSpiralCenter(world, veh.transform.position, out Vector3 newCenter, out int openCount, out int totalCount, out float dirtyRatio))
+                if (PickBestOpenSpiralCenter(world, veh.transform.position, GetTargetMegaRings(veh), out Vector3 newCenter, out int openCount, out int totalCount, out float dirtyRatio, out int chosenRings))
                 {
                     SetStartAnchor(newCenter);
                     _anchorLabel = "Auto";
                     StartSpiral(world, veh);
-                    _log.LogInfo($"Auto-selected next open spiral center: pos=({newCenter.x:F1},{newCenter.z:F1}) openDirty={openCount}/{totalCount} ({dirtyRatio * 100f:F0}%)");
+                    _log.LogInfo($"Auto-selected next open spiral center: pos=({newCenter.x:F1},{newCenter.z:F1}) rings={chosenRings} openDirty={openCount}/{totalCount} ({dirtyRatio * 100f:F0}%)");
                     return;
                 }
             }
@@ -1291,6 +1477,7 @@ namespace MoonAutoSweep
             _spiralCurrentR = rTarget;
             _spiralLoopCount = Mathf.FloorToInt(_spiralProgressRad / (2f * Mathf.PI)) + 1;
             _baseRingDepth = _spiralLoopCount;
+            SaveSpiralCheckpoint(force: false);
 
             spiralPt = SpiralWorldPos(world, rTarget, curTheta, out _, out _);
             distToSpiralPt = Vector3.Distance(vehPos, spiralPt);
@@ -1333,17 +1520,17 @@ namespace MoonAutoSweep
             float errDeg = Vector3.SignedAngle(fwd, moveDir, sphereUp);
             float turn = Mathf.Clamp(errDeg / 20f, -1f, 1f);
             float absErr = Mathf.Abs(errDeg);
-            float drive = absErr > 65f ? 0.35f : (absErr > 32f ? 0.70f : 1.0f);
-            bool faster = !obstacleHit && absErr < 20f && rTarget >= _spiralR0 + 1.0f;
+            float drive = absErr > 70f ? 0.55f : (absErr > 45f ? 0.80f : 1.0f);
+            bool faster = !obstacleHit && absErr < 28f && rTarget >= _spiralR0 + 1.0f;
 
-            // Low-gravity ground-contact protection: slow before lunar crests/drops and track airborne skips
-            bool crestAhead = IsCrestOrDropAhead(world, vehPos, moveDir, out _, out _);
+            // Low-gravity ground-contact protection: only ease off Boost at sharp convex crests
+            int crestLevel = EvaluateTerrainCrestLevel(world, vehPos, moveDir, out float cNear, out float cFar, out float cDrop);
             bool isCleaningNow = true;
             try { isCleaningNow = !veh.CleaningEnabled || veh.Cleaning; } catch { }
-            if (!isCleaningNow && spd > 2.5f)
+            if (!isCleaningNow && spd > 3.0f)
             {
                 faster = false;
-                drive = Mathf.Min(drive, 0.30f);
+                drive = Mathf.Min(drive, 0.60f);
                 if (_airborneMissedSpots.Count < 60)
                 {
                     bool tooClose = false;
@@ -1354,10 +1541,19 @@ namespace MoonAutoSweep
                     if (!tooClose) _airborneMissedSpots.Add(vehPos);
                 }
             }
-            else if (crestAhead)
+            else if (crestLevel >= 2)
             {
                 faster = false;
-                drive = Mathf.Min(drive, 0.50f);
+                drive = spd > 7.8f ? 0.55f : Mathf.Min(drive, 0.85f);
+                if (spd > 6.5f && now >= _nextCrestLogAt)
+                {
+                    _nextCrestLogAt = now + 6.0f;
+                    _log.LogInfo($"Crest slow: spd={spd:F1}m/s level={crestLevel} cNear={cNear:F2} cFar={cFar:F2} drop={cDrop:F2} drive={drive:F2}");
+                }
+            }
+            else if (crestLevel == 1)
+            {
+                faster = false;
             }
 
             Boosting = faster;
@@ -1365,31 +1561,51 @@ namespace MoonAutoSweep
             try { veh.TestDrive(drive, turn, true, faster); } catch { }
         }
 
-        private static bool IsCrestOrDropAhead(MoonWorld world, Vector3 vehPos, Vector3 moveDir, out float crest, out float drop)
+        private static int EvaluateTerrainCrestLevel(MoonWorld world, Vector3 vehPos, Vector3 moveDir, out float crestNear, out float crestFar, out float drop)
         {
-            crest = 0f;
+            crestNear = 0f;
+            crestFar = 0f;
             drop = 0f;
-            if (world == null || moveDir.sqrMagnitude < 0.001f) return false;
+            if (world == null || moveDir.sqrMagnitude < 0.001f) return 0;
 
             try
             {
                 Vector3 centre = world.transform.position;
-                float h0 = Vector3.Distance(vehPos, centre);
-                Vector3 dir1 = (vehPos + moveDir * 4.5f - centre).normalized;
-                Vector3 dir2 = (vehPos + moveDir * 9.0f - centre).normalized;
-                Vector3 s1 = world.SurfaceAt(dir1, out _, out _);
-                Vector3 s2 = world.SurfaceAt(dir2, out _, out _);
-                if (s1.sqrMagnitude < 1f || s2.sqrMagnitude < 1f) return false;
+                Vector3 d0 = (vehPos - centre).normalized;
+                Vector3 d1 = (vehPos + moveDir * 3.5f - centre).normalized;
+                Vector3 d2 = (vehPos + moveDir * 7.5f - centre).normalized;
+                Vector3 d3 = (vehPos + moveDir * 12.5f - centre).normalized;
 
+                Vector3 s0 = world.SurfaceAt(d0, out _, out _);
+                Vector3 s1 = world.SurfaceAt(d1, out _, out _);
+                Vector3 s2 = world.SurfaceAt(d2, out _, out _);
+                Vector3 s3 = world.SurfaceAt(d3, out _, out _);
+                if (s0.sqrMagnitude < 1f || s1.sqrMagnitude < 1f || s2.sqrMagnitude < 1f || s3.sqrMagnitude < 1f)
+                    return 0;
+
+                float h0 = Vector3.Distance(s0, centre);
                 float h1 = Vector3.Distance(s1, centre);
                 float h2 = Vector3.Distance(s2, centre);
-                crest = h1 - 0.5f * (h0 + h2);
-                drop = h0 - h2;
-                return crest > 0.35f || drop > 0.85f;
+                float h3 = Vector3.Distance(s3, centre);
+
+                crestNear = h1 - 0.5f * (h0 + h2);
+                crestFar = h2 - 0.5f * (h1 + h3);
+                float slope01 = (h1 - h0) / 3.5f;
+                float slope12 = (h2 - h1) / 4.0f;
+                float slope23 = (h3 - h2) / 5.0f;
+                float breakNear = slope01 - slope12;
+                float breakFar = slope12 - slope23;
+                drop = Mathf.Max(h0 - h2, (h0 - h3) * 0.65f);
+
+                if (crestNear > 0.28f || breakNear > 0.18f || (h0 - h2) > 1.40f)
+                    return 2;
+                if (crestFar > 0.30f || breakFar > 0.18f)
+                    return 1;
+                return 0;
             }
             catch
             {
-                return false;
+                return 0;
             }
         }
 
@@ -1487,6 +1703,7 @@ namespace MoonAutoSweep
                 return;
             }
 
+            SaveSpiralCheckpoint(force: true);
             _mode = VehMode.MopUp;
             _mopLaneIndex = 0;
             _log.LogInfo($"Entered MopUp at {dustKg:F0}/{dustCap:F0}kg: hexes={mopHexes.Count} airSpots={_airborneMissedSpots.Count} lanes={_mopLanes.Count}");
@@ -1615,11 +1832,21 @@ namespace MoonAutoSweep
             DriveVehicleTo(veh, targetPt, working: true, allowBoost: false, dt: dt);
         }
 
-        private bool PickBestOpenSpiralCenter(MoonWorld world, Vector3 refPos, out Vector3 bestCenter, out int bestOpenCount, out int bestTotalCount, out float bestDirtyRatio)
+        private static int GetTargetMegaRings(MoonPrototypeVehicle veh)
+        {
+            double cap = 0.0;
+            try { if (veh != null) cap = veh.DustCapacityKg; } catch { }
+            if (cap >= 1500.0) return 6;
+            if (cap >= 400.0) return 4;
+            return 3;
+        }
+
+        private bool PickBestOpenSpiralCenter(MoonWorld world, Vector3 refPos, int targetRings, out Vector3 bestCenter, out int bestOpenCount, out int bestTotalCount, out float bestDirtyRatio, out int chosenRings)
         {
             bestCenter = refPos;
             bestOpenCount = 0;
-            bestTotalCount = 37;
+            chosenRings = Mathf.Clamp(targetRings, 3, 6);
+            bestTotalCount = 1 + 3 * chosenRings * (chosenRings + 1);
             bestDirtyRatio = 0f;
             if (world == null || world.Regions == null) return false;
 
@@ -1628,6 +1855,28 @@ namespace MoonAutoSweep
             float sphereRadius = Mathf.Max(100f, Vector3.Distance(refPos, centre));
             var beltRegions = BuildExpandedBeltRegions(world, refPos, keepAnchorHex: false);
 
+            var hexOpenDirtyCache = new Dictionary<int, bool>(4096);
+            bool IsHexOpenDirty(int h)
+            {
+                if (hexOpenDirtyCache.TryGetValue(h, out bool cached)) return cached;
+                bool ok = false;
+                if (!beltRegions.Contains(h))
+                {
+                    bool hc = false;
+                    bool hs = false;
+                    try { hc = world.IsRegionComplete(h); } catch { }
+                    try { hs = world.IsStationGround(h); } catch { }
+                    if (!hc && !hs)
+                    {
+                        float hProg = 0f;
+                        try { hProg = world.RegionProgress(h); } catch { }
+                        ok = hProg < 0.25f;
+                    }
+                }
+                hexOpenDirtyCache[h] = ok;
+                return ok;
+            }
+
             int startRid = regions.Find((refPos - centre).normalized);
             if (startRid < 0 || startRid >= regions.Count) return false;
 
@@ -1635,12 +1884,12 @@ namespace MoonAutoSweep
             var queue = new Queue<int>();
             queue.Enqueue(startRid);
             var neighborhood = new HashSet<int>();
-            var ringFrontier = new List<int>(24);
+            var ringFrontier = new List<int>(64);
 
             float bestScore = float.MinValue;
             bool found = false;
 
-            while (queue.Count > 0 && visited.Count < 2000)
+            while (queue.Count > 0 && visited.Count < 3500)
             {
                 int cid = queue.Dequeue();
                 int nCount = regions.NeighbourCount(cid);
@@ -1653,37 +1902,26 @@ namespace MoonAutoSweep
                     }
                 }
 
-                if (beltRegions.Contains(cid)) continue;
-                bool complete = false;
-                bool stationGround = false;
-                try { complete = world.IsRegionComplete(cid); } catch { }
-                try { stationGround = world.IsStationGround(cid); } catch { }
-                if (complete || stationGround) continue;
+                if (!IsHexOpenDirty(cid)) continue;
 
-                Vector3 cDir = regions.Centers[cid].normalized;
-                Vector3 cPos = centre + cDir * sphereRadius;
-                bool onStruct = false;
-                try
+                // Fast 1-ring prefilter before expanding full 6-ring mega-circle
+                int localOpen = 0;
+                for (int i = 0; i < nCount; i++)
                 {
-                    Vector3 surf = world.SurfaceAt(cDir, out _, out onStruct);
-                    if (surf.sqrMagnitude > 1f) cPos = surf;
+                    int nb = regions.Neighbour(cid, i);
+                    if (nb >= 0 && nb < regions.Count && IsHexOpenDirty(nb)) localOpen++;
                 }
-                catch { }
-                if (onStruct) continue;
+                if (localOpen < 5) continue;
 
-                float visH = 0f;
-                try { visH = world.VisibleDustHeight(cPos); } catch { }
-                if (visH <= 0.003f) continue;
-
-                // Inspect full 3-ring (~65m radius, up to 37 hexes) mega-circle around cid
+                // Inspect full targetRings mega-circle (6 rings ~115m radius, 127 hexes)
                 neighborhood.Clear();
                 ringFrontier.Clear();
                 neighborhood.Add(cid);
                 ringFrontier.Add(cid);
-                for (int depth = 0; depth < 3; depth++)
+                for (int depth = 0; depth < chosenRings; depth++)
                 {
                     int fCount = ringFrontier.Count;
-                    var nextFrontier = new List<int>();
+                    var nextFrontier = new List<int>(fCount * 2 + 6);
                     for (int f = 0; f < fCount; f++)
                     {
                         int hCur = ringFrontier[f];
@@ -1703,36 +1941,42 @@ namespace MoonAutoSweep
                 int openDirtyCount = 0;
                 foreach (int h in neighborhood)
                 {
-                    if (beltRegions.Contains(h)) continue;
-                    bool hc = false;
-                    bool hs = false;
-                    try { hc = world.IsRegionComplete(h); } catch { }
-                    try { hs = world.IsStationGround(h); } catch { }
-                    if (hc || hs) continue;
-
-                    float hProg = 0f;
-                    try { hProg = world.RegionProgress(h); } catch { }
-                    if (hProg < 0.25f) openDirtyCount++;
+                    if (IsHexOpenDirty(h)) openDirtyCount++;
                 }
 
                 int totalCount = neighborhood.Count;
-                if (totalCount == 0 || openDirtyCount < 5) continue;
+                if (totalCount == 0 || openDirtyCount < 10) continue;
 
                 float dirtyRatio = (float)openDirtyCount / totalCount;
-                float distToRef = Vector3.Distance(cPos, refPos);
+                Vector3 cDir = regions.Centers[cid].normalized;
+                Vector3 cPosApprox = centre + cDir * sphereRadius;
+                float distToRef = Vector3.Distance(cPosApprox, refPos);
                 float score = dirtyRatio >= 0.90f
-                    ? (10000f + openDirtyCount * 25f - distToRef * 0.25f)
+                    ? (10000f + dirtyRatio * 2000f + openDirtyCount * 15f - distToRef * 0.20f)
                     : (dirtyRatio * 5000f - distToRef * 0.15f);
 
-                if (score > bestScore)
+                if (score <= bestScore) continue;
+
+                Vector3 cPos = cPosApprox;
+                bool onStruct = false;
+                try
                 {
-                    bestScore = score;
-                    bestCenter = cPos;
-                    bestOpenCount = openDirtyCount;
-                    bestTotalCount = totalCount;
-                    bestDirtyRatio = dirtyRatio;
-                    found = true;
+                    Vector3 surf = world.SurfaceAt(cDir, out _, out onStruct);
+                    if (surf.sqrMagnitude > 1f) cPos = surf;
                 }
+                catch { }
+                if (onStruct) continue;
+
+                float visH = 0f;
+                try { visH = world.VisibleDustHeight(cPos); } catch { }
+                if (visH <= 0.003f) continue;
+
+                bestScore = score;
+                bestCenter = cPos;
+                bestOpenCount = openDirtyCount;
+                bestTotalCount = totalCount;
+                bestDirtyRatio = dirtyRatio;
+                found = true;
             }
 
             return found;
