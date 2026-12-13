@@ -204,6 +204,14 @@ namespace MoonAutoSweep
                 if (now - _startedAt > 45.0f)
                 {
                     _log.LogWarning($"Delivery walk timeout ({dist:F1}m from {CurrentTargetLabel})");
+                    if (_targetKind == TargetKind.Machine && _targetMachineId >= 0)
+                    {
+                        _machineFullUntil[_targetMachineId] = now + 60.0f;
+                    }
+                    else if (_targetKind == TargetKind.Belt && _targetBeltId >= 0)
+                    {
+                        _fullBelts.Add(_targetBeltId);
+                    }
                     if (carrying && canister != null) { try { canister.TryDrop(out _); } catch { } }
                     if (isFull) ShouldPauseAfterFailure = true;
                     IsActive = false;
@@ -242,7 +250,7 @@ namespace MoonAutoSweep
             walker.TestJump = false;
             if (brush != null) { try { brush.TestSweep = false; } catch { } }
 
-            if (now - _aimEnteredAt > 12.0f)
+            if (now - _aimEnteredAt > 25.0f)
             {
                 _log.LogWarning($"Delivery aim/deposit timeout at {CurrentTargetLabel} (carrying={carrying}, kg={kg:F2}, failures={_actionFailures})");
                 if (carrying && canister != null) { try { canister.TryDrop(out _); } catch { } }
@@ -307,6 +315,40 @@ namespace MoonAutoSweep
             return IsActive;
         }
 
+        private bool TryShiftOrWalkToEmptyBeltSpot(MoonWorld world, MoonWalker walker)
+        {
+            if (world == null || walker == null || _targetBeltId < 0) return false;
+            try
+            {
+                if (!world.TryGetConveyor(_targetBeltId, out var belt) || belt == null) return false;
+                Vector3 playerPos = walker.transform.position;
+
+                if (FindBestEmptyBeltSpot(world, belt, playerPos, 4.8f, out Vector3 nearEmpty, out _) &&
+                    Vector3.Distance(nearEmpty, _targetAimPoint) > 0.25f)
+                {
+                    _targetAimPoint = nearEmpty;
+                    _nextActionAt = Time.unscaledTime + 0.14f;
+                    return true;
+                }
+
+                if (FindBestEmptyBeltSpot(world, belt, playerPos, 24.0f, out Vector3 farEmpty, out _))
+                {
+                    float walkDist = Vector3.Distance(playerPos, farEmpty);
+                    _targetWalkPoint = farEmpty;
+                    _targetAimPoint = farEmpty;
+                    _subState = SubState.WalkToTarget;
+                    _walkBestDist = walkDist;
+                    _walkProgressAt = Time.unscaledTime;
+                    _beltRoomWaits = 0;
+                    _sweep.ResetStuckState(playerPos);
+                    _log.LogInfo($"Belt #{_targetBeltId} spot full, walking {walkDist:F1}m to empty slot");
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void HandleBeltDeposit(
             MoonWorld world,
             MoonWalker walker,
@@ -343,13 +385,15 @@ namespace MoonAutoSweep
                     }
                 }
 
-                // Shift aim toward an empty spot on this belt within reach
-                ShiftBeltAimToEmptySpot(world, walker.transform.position);
+                if (TryShiftOrWalkToEmptyBeltSpot(world, walker))
+                {
+                    return;
+                }
 
-                if (_beltRoomWaits < 3)
+                if (_beltRoomWaits < 6)
                 {
                     _beltRoomWaits++;
-                    _nextActionAt = now + 0.45f;
+                    _nextActionAt = now + 0.40f;
                     return;
                 }
 
@@ -366,11 +410,13 @@ namespace MoonAutoSweep
                 return;
             }
 
-            // Re-target an empty spot if current aim lost room
+            // Re-target an empty spot if current aim lost room; wait one tick for TestLook rotation
             if (!canister.beltRoom || canister.aimedBelt <= 0)
             {
-                ShiftBeltAimToEmptySpot(world, walker.transform.position);
-                try { canister.AimBelt(); } catch { }
+                if (TryShiftOrWalkToEmptyBeltSpot(world, walker))
+                {
+                    return;
+                }
             }
 
             string beltMsg = "";
@@ -386,12 +432,18 @@ namespace MoonAutoSweep
                 return;
             }
 
-            if ((!canister.beltRoom || (beltMsg != null && beltMsg.Contains("没有空位"))) && _beltRoomWaits < 3)
+            if (!canister.beltRoom || (beltMsg != null && beltMsg.Contains("没有空位")))
             {
-                _beltRoomWaits++;
-                ShiftBeltAimToEmptySpot(world, walker.transform.position);
-                _nextActionAt = now + 0.45f;
-                return;
+                if (TryShiftOrWalkToEmptyBeltSpot(world, walker))
+                {
+                    return;
+                }
+                if (_beltRoomWaits < 6)
+                {
+                    _beltRoomWaits++;
+                    _nextActionAt = now + 0.40f;
+                    return;
+                }
             }
 
             _actionFailures++;
@@ -461,7 +513,7 @@ namespace MoonAutoSweep
                     && (msg.Contains("满") || msg.IndexOf("full", StringComparison.OrdinalIgnoreCase) >= 0);
                 if (msgFull)
                 {
-                    _machineFullUntil[_targetMachineId] = now + 45.0f;
+                    _machineFullUntil[_targetMachineId] = now + 120.0f;
                     _fullMachines.Add(_targetMachineId);
                     SwitchToFallbackOrFinish(world, walker, isFull);
                     return;
@@ -707,8 +759,8 @@ namespace MoonAutoSweep
 
             if (world == null) return;
 
-            const float MachineBonusMeters = 20f;
-            float bestTier1Score = 100f;
+            const float MachineBonusMeters = 35f;
+            float bestTier1Score = 180f;
             TargetKind bestTier1Kind = TargetKind.None;
             int bestTier1Id = -1;
             int bestTier1MachineKind = -1;
@@ -761,8 +813,8 @@ namespace MoonAutoSweep
                 }
             }
 
-            // Scan direct processing machines & packagers (Tier 1, prioritized with a 20m bonus over belts)
-            if (world.depots != null)
+            // Scan direct processing machines & packagers (Tier 1, prioritized with a 35m bonus over belts)
+            if (!_skipBeltsThisTrip && world.depots != null)
             {
                 try
                 {
@@ -774,8 +826,8 @@ namespace MoonAutoSweep
                         if (dep == null || _fullMachines.Contains(dep.id)) continue;
                         if (_machineFullUntil.TryGetValue(dep.id, out float fullUntil) && now < fullUntil) continue;
 
-                        bool isPackager = false;
-                        try { isPackager = world.IsPackager(dep.id); } catch { isPackager = false; }
+                        bool isPackager = dep.kind == MoonWorld.PackagerKind;
+                        try { if (!isPackager) isPackager = world.IsPackager(dep.id); } catch { }
                         bool isProc = false;
                         try { isProc = MoonWorld.IsProcessor(dep.kind); } catch { isProc = false; }
                         bool isProcMachine = isProc
@@ -788,7 +840,7 @@ namespace MoonAutoSweep
                         {
                             try
                             {
-                                if (world.PackagerKilograms(dep.id) >= MoonWorld.PackagerCapacityKg - 0.5)
+                                if (world.PackagerKilograms(dep.id) >= MoonWorld.PackagerCapacityKg - 1.0)
                                     continue;
                             }
                             catch { }
@@ -796,7 +848,7 @@ namespace MoonAutoSweep
 
                         Vector3 mPos = worldCentre + new Vector3(dep.x, dep.y, dep.z);
                         float d = Vector3.Distance(playerPos, mPos);
-                        if (d <= 120f)
+                        if (d <= 180f)
                         {
                             float score = d - MachineBonusMeters;
                             if (score < bestTier1Score)

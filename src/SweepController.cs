@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using BepInEx.Logging;
 using Il2CppInterop.Runtime;
 using MoonCleaners;
@@ -29,7 +31,7 @@ namespace MoonAutoSweep
 
     public sealed class SweepController
     {
-        private enum SweepMode { Lanes, AimCleanup }
+        private enum SweepMode { Spiral, Lanes, AimCleanup }
 
         private static bool _loggedPropertyFallback;
         private static bool _savedRotLockKnown;
@@ -42,7 +44,28 @@ namespace MoonAutoSweep
         private readonly ManualLogSource _log;
 
         private readonly HashSet<int> _finishedRegions = new HashSet<int>();
-        private SweepMode _mode = SweepMode.Lanes;
+        private SweepMode _mode = SweepMode.Spiral;
+        private bool _hexCleanupMode;
+
+        // Phase 0: On-foot outward spiral
+        private bool _spiralInitialized;
+        private Vector3 _spiralCenterDir;
+        private Vector3 _spiralE1;
+        private Vector3 _spiralE2;
+        private float _spiralSphereRadius = 2000f;
+        private float _spiralR0 = 1.5f;
+        private float _spiralRowStep = 2.0f;
+        private float _spiralStartAngle;
+        private float _spiralProgressRad;
+        private float _spiralBestProgressRad;
+        private float _spiralDirSign = 1f;
+        private bool _spiralEntered;
+        private float _spiralCurrentR;
+        private int _spiralLoopCount = 1;
+        private float _spiralProgressAt;
+        private static readonly string FootCheckpointPath = Path.Combine(BepInEx.Paths.ConfigPath, "MoonAutoSweep_foot_spiral.txt");
+        private float _nextCheckpointSaveAt;
+        private float _lastSavedProgressRad = -1f;
 
         // Phase 1: Boustrophedon lanes
         private List<SweepLane> _lanes = new List<SweepLane>();
@@ -76,6 +99,7 @@ namespace MoonAutoSweep
         private int _baseRingDepth;
         private Vector3 _startAnchorPos;
         private bool _hasStartAnchor;
+        private string _anchorLabel = "F8";
         private HashSet<int> _beltRegions;
         private float _beltRegionsAt;
 
@@ -110,16 +134,20 @@ namespace MoonAutoSweep
         public int LaneCount => _lanes.Count;
         public int FinishedCount => _finishedRegions.Count;
         public float PlannedBrushWidth => _plannedBrushWidth;
+        public string AnchorShortTag => _anchorLabel;
         public float PlannedCoreWidth => _plannedCoreWidth;
         public string PlannedToolName => _plannedToolName;
         public int BaseRingDepth => _baseRingDepth;
         public float LookAheadDist => _lookAheadDist;
         public float PitchBias => _pitchBias;
         public float LockedAngleDeg => _currentLockedAngle;
+        public bool IsHexCleanupMode => _hexCleanupMode;
         public ToolMetrics LastToolMetrics { get; private set; }
-        public string ModeLabel => _mode == SweepMode.Lanes
-            ? $"Lanes {Mathf.Min(_laneIndex + 1, Mathf.Max(1, _lanes.Count))}/{_lanes.Count}"
-            : $"Cleanup {_remainingDirtyCount}";
+        public string ModeLabel => _mode == SweepMode.Spiral
+            ? $"Spiral R={_spiralCurrentR:F1}m L{_spiralLoopCount}"
+            : (_mode == SweepMode.Lanes
+                ? $"查漏 Lanes {Mathf.Min(_laneIndex + 1, Mathf.Max(1, _lanes.Count))}/{_lanes.Count}"
+                : $"查漏 Cleanup {_remainingDirtyCount}");
 
         public SweepController(HexPlanner planner, ManualLogSource log)
         {
@@ -169,6 +197,10 @@ namespace MoonAutoSweep
                     brush.TestSweep = false;
                     if (_savedRotLockKnown)
                     {
+                        if (brush.toolRotationLocked != _savedRotLock)
+                        {
+                            try { brush.ToggleToolRotationLock(); } catch { }
+                        }
                         brush.toolRotationLocked = _savedRotLock;
                         brush.lockedSweepAngle = _savedSweepAngle;
                         _savedRotLockKnown = false;
@@ -189,6 +221,10 @@ namespace MoonAutoSweep
                     _savedSweepAngle = brush.lockedSweepAngle;
                     _savedRotLockKnown = true;
                 }
+                if (!brush.toolRotationLocked)
+                {
+                    try { brush.ToggleToolRotationLock(); } catch { }
+                }
                 brush.toolRotationLocked = true;
                 brush.lockedSweepAngle = angleDeg;
             }
@@ -199,11 +235,34 @@ namespace MoonAutoSweep
         {
             _startAnchorPos = pos;
             _hasStartAnchor = true;
+            _anchorLabel = "F8";
+        }
+
+        public bool JumpToBestOpenSpiral(MoonWorld world, MoonWalker walker, MoonBrush brush, MoonDustInventory inventory)
+        {
+            if (world == null || walker == null) return false;
+            if (VehicleController.PickBestOpenSpiralCenter(world, walker.transform.position, targetRings: 3, out Vector3 bestCenter, out int openCount, out int totalCount, out float dirtyRatio, out int chosenRings))
+            {
+                SetStartAnchor(bestCenter);
+                _anchorLabel = "F7";
+                StartFootSpiral(world, walker, brush, inventory);
+                _log.LogInfo($"F7 foot jump to 90%+ dirty open zone: pos=({bestCenter.x:F1},{bestCenter.z:F1}) rings={chosenRings} openDirty={openCount}/{totalCount} ({dirtyRatio * 100f:F0}%) dist={Vector3.Distance(walker.transform.position, bestCenter):F1}m");
+                return true;
+            }
+            _log.LogWarning("F7 foot: no suitable open dirty zone found");
+            return false;
         }
 
         public void ResetPlan()
         {
-            _mode = SweepMode.Lanes;
+            _mode = SweepMode.Spiral;
+            _hexCleanupMode = false;
+            _spiralInitialized = false;
+            _spiralEntered = false;
+            _spiralProgressRad = 0f;
+            _spiralBestProgressRad = 0f;
+            _spiralCurrentR = 0f;
+            _spiralLoopCount = 1;
             _lanes.Clear();
             _laneIndex = 0;
             _dustGrid.Clear();
@@ -305,12 +364,383 @@ namespace MoonAutoSweep
             return m;
         }
 
+        private static float GetFootSpiralRowStep(float effWidth) => Mathf.Clamp(effWidth * 0.92f, 0.35f, 5.5f);
+
+        private static float GetFootSpiralStartRadius(float rowStep) => Mathf.Clamp(rowStep * 0.55f, 0.8f, 3.0f);
+
+        private static void BuildSpiralBasis(Vector3 up, out Vector3 e1, out Vector3 e2)
+        {
+            Vector3 refAxis = Mathf.Abs(Vector3.Dot(up, Vector3.up)) < 0.9f ? Vector3.up : Vector3.right;
+            e1 = Vector3.Cross(refAxis, up).normalized;
+            e2 = Vector3.Cross(up, e1).normalized;
+        }
+
+        private Vector3 SpiralWorldPos(MoonWorld world, float r, float theta, out Vector3 dir, out bool onStructure)
+        {
+            onStructure = false;
+            float u = r * Mathf.Cos(theta);
+            float v = r * Mathf.Sin(theta);
+            dir = (_spiralCenterDir * _spiralSphereRadius + _spiralE1 * u + _spiralE2 * v).normalized;
+            Vector3 worldCentre = world != null ? world.transform.position : Vector3.zero;
+            if (world != null)
+            {
+                try
+                {
+                    Vector3 surf = world.SurfaceAt(dir, out _, out onStructure);
+                    if (surf.sqrMagnitude > 1f)
+                    {
+                        float distFromCentre = Vector3.Distance(surf, worldCentre);
+                        if (distFromCentre > _spiralSphereRadius * 0.5f && distFromCentre < _spiralSphereRadius * 1.5f)
+                        {
+                            return surf;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return worldCentre + dir * _spiralSphereRadius;
+        }
+
+        public void StartFootSpiral(MoonWorld world, MoonWalker walker, MoonBrush brush, MoonDustInventory inventory)
+        {
+            if (world == null || walker == null) return;
+
+            _hexCleanupMode = false;
+            _mode = SweepMode.Spiral;
+            Vector3 playerPos = walker.transform.position;
+            Vector3 centre = world.transform.position;
+            _spiralSphereRadius = Mathf.Max(100f, Vector3.Distance(playerPos, centre));
+
+            var m = ResolveToolMetrics(world, brush, inventory);
+            LastToolMetrics = m;
+            _plannedToolName = m.ToolName;
+            _plannedBrushWidth = m.EffectiveWidth;
+            _plannedCoreWidth = m.CoreWidth;
+            _lookAheadDist = Mathf.Clamp(m.Reach * 0.55f, 1.8f, 3.5f);
+            _pitchBias = 0f;
+
+            if (!_hasStartAnchor)
+            {
+                SetStartAnchor(playerPos);
+            }
+
+            if (_anchorLabel != "F7") _anchorLabel = "F8";
+
+            _spiralRowStep = GetFootSpiralRowStep(m.EffectiveWidth);
+            _spiralR0 = GetFootSpiralStartRadius(_spiralRowStep);
+            _spiralCenterDir = (_startAnchorPos - centre).normalized;
+            BuildSpiralBasis(_spiralCenterDir, out _spiralE1, out _spiralE2);
+
+            Vector3 pDir = (playerPos - centre).normalized;
+            Vector3 off = (pDir - _spiralCenterDir * Vector3.Dot(pDir, _spiralCenterDir)) * _spiralSphereRadius;
+            float u = Vector3.Dot(off, _spiralE1);
+            float v = Vector3.Dot(off, _spiralE2);
+            if (u * u + v * v > 1.0f)
+            {
+                _spiralStartAngle = Mathf.Atan2(v, u);
+            }
+            else
+            {
+                Vector3 fwd = walker.transform.forward;
+                float fu = Vector3.Dot(fwd, _spiralE1);
+                float fv = Vector3.Dot(fwd, _spiralE2);
+                _spiralStartAngle = (fu * fu + fv * fv > 0.001f) ? Mathf.Atan2(fv, fu) : 0f;
+            }
+
+            _spiralDirSign = 1f;
+            _spiralProgressRad = 0f;
+            _spiralBestProgressRad = 0f;
+            _spiralEntered = false;
+            _spiralCurrentR = _spiralR0;
+            _spiralLoopCount = 1;
+            _baseRingDepth = 1;
+
+            var excluded = BeltExclusion(world, centre);
+
+            // Pre-skip already-clean or belt/structure inner arc up to 250m
+            float b = _spiralRowStep / (2f * Mathf.PI);
+            float scanRad = 0f;
+            float scannedArc = 0f;
+            while (scannedArc < 250.0f)
+            {
+                float rr = _spiralR0 + b * scanRad;
+                float th = _spiralStartAngle + _spiralDirSign * scanRad;
+                Vector3 wp = SpiralWorldPos(world, rr, th, out Vector3 sDir, out bool onStruct);
+                bool usable = !onStruct;
+                if (usable && world.Regions != null)
+                {
+                    try
+                    {
+                        int rid = world.Regions.Find(sDir);
+                        if (rid >= 0 && ((excluded != null && excluded.Contains(rid)) || IsAuthoritativelyComplete(world, rid)))
+                        {
+                            usable = false;
+                        }
+                    }
+                    catch { }
+                }
+                if (usable)
+                {
+                    try { usable = world.VisibleDustHeight(wp) > 0.003f; } catch { }
+                }
+                if (usable) break;
+
+                scanRad += 1.5f / Mathf.Max(rr, 1.0f);
+                scannedArc += 1.5f;
+            }
+            if (scanRad > 0.5f && scannedArc < 250.0f)
+            {
+                _spiralProgressRad = scanRad;
+                _spiralBestProgressRad = scanRad;
+                _spiralEntered = true;
+                _spiralCurrentR = _spiralR0 + b * scanRad;
+                _spiralLoopCount = Mathf.FloorToInt(scanRad / (2f * Mathf.PI)) + 1;
+                _baseRingDepth = _spiralLoopCount;
+            }
+
+            try
+            {
+                if (world.Regions != null)
+                {
+                    _currentRegionId = world.Regions.Find((playerPos - centre).normalized);
+                }
+            }
+            catch { }
+
+            _spiralInitialized = true;
+            _spiralProgressAt = Time.unscaledTime;
+            ResetStuckState(playerPos);
+            _log.LogInfo($"Built foot outward spiral: r0={_spiralR0:F1}m step={_spiralRowStep:F2}m (2% overlap) tool={m.ToolName} effW={m.EffectiveWidth:F2}m");
+            SaveFootSpiralCheckpoint(force: true);
+        }
+
+        public void SaveFootSpiralCheckpoint(bool force = false)
+        {
+            if (!_spiralInitialized || _hexCleanupMode) return;
+            float now = Time.unscaledTime;
+            if (!force && (now < _nextCheckpointSaveAt || Mathf.Abs(_spiralProgressRad - _lastSavedProgressRad) < 0.05f))
+                return;
+
+            try
+            {
+                string dir = Path.GetDirectoryName(FootCheckpointPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+                var ic = CultureInfo.InvariantCulture;
+                string F3(Vector3 v) => string.Create(ic, $"{v.x:G9},{v.y:G9},{v.z:G9}");
+                string[] lines =
+                {
+                    "active=1",
+                    $"anchorPos={F3(_startAnchorPos)}",
+                    $"centerDir={F3(_spiralCenterDir)}",
+                    $"e1={F3(_spiralE1)}",
+                    $"e2={F3(_spiralE2)}",
+                    string.Create(ic, $"sphereRadius={_spiralSphereRadius:G9}"),
+                    string.Create(ic, $"r0={_spiralR0:G9}"),
+                    string.Create(ic, $"rowStep={_spiralRowStep:G9}"),
+                    string.Create(ic, $"startAngle={_spiralStartAngle:G9}"),
+                    string.Create(ic, $"progressRad={_spiralProgressRad:G9}"),
+                    string.Create(ic, $"dirSign={_spiralDirSign:G9}"),
+                    string.Create(ic, $"lastPlanWidth={_plannedBrushWidth:G9}")
+                };
+                File.WriteAllLines(FootCheckpointPath, lines);
+                _lastSavedProgressRad = _spiralProgressRad;
+                _nextCheckpointSaveAt = now + 5.0f;
+            }
+            catch { }
+        }
+
+        public bool TryResumeFootSpiralCheckpoint(MoonWorld world, MoonWalker walker, MoonBrush brush, MoonDustInventory inventory)
+        {
+            if (world == null || walker == null) return false;
+            Vector3 playerPos = walker.transform.position;
+            float now = Time.unscaledTime;
+
+            if (_spiralInitialized)
+            {
+                Vector3 spiralAnchor = world.transform.position + _spiralCenterDir * _spiralSphereRadius;
+                float maxRange = Mathf.Max(300f, _spiralCurrentR + 150f);
+                if (Vector3.Distance(playerPos, spiralAnchor) <= maxRange)
+                {
+                    _startAnchorPos = spiralAnchor;
+                    _hasStartAnchor = true;
+                    _hexCleanupMode = false;
+                    _mode = SweepMode.Spiral;
+                    ResetStuckState(playerPos);
+                    _spiralProgressAt = now;
+                    _log.LogInfo($"Resumed in-memory foot spiral: R={_spiralCurrentR:F1}m L{_spiralLoopCount} progress={_spiralProgressRad:F2}rad");
+                    return true;
+                }
+                return false;
+            }
+
+            if (!File.Exists(FootCheckpointPath)) return false;
+
+            try
+            {
+                var ic = CultureInfo.InvariantCulture;
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string rawLine in File.ReadAllLines(FootCheckpointPath))
+                {
+                    if (string.IsNullOrWhiteSpace(rawLine)) continue;
+                    int eq = rawLine.IndexOf('=');
+                    if (eq <= 0) continue;
+                    map[rawLine.Substring(0, eq).Trim()] = rawLine.Substring(eq + 1).Trim();
+                }
+
+                if (!map.TryGetValue("active", out string act) || act != "1") return false;
+
+                bool ParseV3(string key, out Vector3 v)
+                {
+                    v = Vector3.zero;
+                    if (!map.TryGetValue(key, out string s)) return false;
+                    string[] p = s.Split(',');
+                    if (p.Length != 3) return false;
+                    return float.TryParse(p[0], NumberStyles.Float, ic, out v.x)
+                        && float.TryParse(p[1], NumberStyles.Float, ic, out v.y)
+                        && float.TryParse(p[2], NumberStyles.Float, ic, out v.z);
+                }
+
+                bool ParseF(string key, out float f)
+                {
+                    f = 0f;
+                    return map.TryGetValue(key, out string s) && float.TryParse(s, NumberStyles.Float, ic, out f);
+                }
+
+                if (!ParseV3("anchorPos", out Vector3 anchorPos) ||
+                    !ParseV3("centerDir", out Vector3 centerDir) ||
+                    !ParseV3("e1", out Vector3 e1) ||
+                    !ParseV3("e2", out Vector3 e2) ||
+                    !ParseF("sphereRadius", out float sphereRadius) ||
+                    !ParseF("r0", out float r0) ||
+                    !ParseF("rowStep", out float rowStep) ||
+                    !ParseF("startAngle", out float startAngle) ||
+                    !ParseF("progressRad", out float progressRad) ||
+                    !ParseF("dirSign", out float dirSign))
+                {
+                    return false;
+                }
+
+                if (centerDir.sqrMagnitude < 0.1f || e1.sqrMagnitude < 0.1f || e2.sqrMagnitude < 0.1f ||
+                    sphereRadius <= 100f || r0 <= 0.3f || rowStep <= 0.2f || progressRad < 0f)
+                {
+                    return false;
+                }
+
+                float b = rowStep / (2f * Mathf.PI);
+                float currentR = r0 + b * progressRad;
+                if (Vector3.Distance(playerPos, anchorPos) > Mathf.Max(300f, currentR + 150f))
+                {
+                    return false;
+                }
+
+                var m = ResolveToolMetrics(world, brush, inventory);
+                LastToolMetrics = m;
+                _plannedToolName = m.ToolName;
+                _plannedBrushWidth = m.EffectiveWidth;
+                _plannedCoreWidth = m.CoreWidth;
+                _lookAheadDist = Mathf.Clamp(m.Reach * 0.55f, 1.8f, 3.5f);
+                _pitchBias = 0f;
+
+                _hexCleanupMode = false;
+                _mode = SweepMode.Spiral;
+                _startAnchorPos = anchorPos;
+                _hasStartAnchor = true;
+                _spiralCenterDir = centerDir.normalized;
+                _spiralE1 = e1.normalized;
+                _spiralE2 = e2.normalized;
+                _spiralSphereRadius = sphereRadius;
+                _spiralR0 = r0;
+                if (_anchorLabel != "F7") _anchorLabel = "F8";
+
+            _spiralRowStep = GetFootSpiralRowStep(m.EffectiveWidth);
+                _spiralStartAngle = startAngle;
+                _spiralProgressRad = progressRad;
+                _spiralBestProgressRad = progressRad;
+                _spiralDirSign = dirSign >= 0f ? 1f : -1f;
+                _spiralEntered = true;
+
+                float bCur = _spiralRowStep / (2f * Mathf.PI);
+                _spiralCurrentR = _spiralR0 + bCur * _spiralProgressRad;
+                _spiralLoopCount = Mathf.FloorToInt(_spiralProgressRad / (2f * Mathf.PI)) + 1;
+                _baseRingDepth = _spiralLoopCount;
+
+                _spiralInitialized = true;
+                _spiralProgressAt = now;
+                _lastSavedProgressRad = _spiralProgressRad;
+                ResetStuckState(playerPos);
+
+                Vector3 targetPt = SpiralWorldPos(world, _spiralCurrentR, _spiralStartAngle + _spiralDirSign * _spiralProgressRad, out _, out _);
+                float distToPt = Vector3.Distance(playerPos, targetPt);
+                _log.LogInfo($"Resumed disk foot spiral checkpoint: R={_spiralCurrentR:F1}m L{_spiralLoopCount} progress={_spiralProgressRad:F2}rad dist={distToPt:F1}m");
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void StartHexCleanupMode(MoonWorld world, MoonWalker walker, MoonBrush brush, MoonDustInventory inventory)
+        {
+            if (world == null || walker == null) return;
+
+            SaveFootSpiralCheckpoint(force: true);
+            _hexCleanupMode = true;
+            Vector3 playerPos = walker.transform.position;
+            Vector3 centre = world.transform.position;
+            SetStartAnchor(playerPos);
+            _finishedRegions.Clear();
+
+            var excluded = BeltExclusion(world, centre);
+            int regionId = -1;
+            try
+            {
+                if (world.Regions != null)
+                {
+                    int curRid = world.Regions.Find((playerPos - centre).normalized);
+                    if (curRid >= 0 && curRid < world.Regions.Count)
+                    {
+                        bool stationGround = false;
+                        try { stationGround = world.IsStationGround(curRid); } catch { }
+                        bool inBelt = excluded != null && excluded.Contains(curRid);
+                        if (!stationGround && !inBelt && !IsAuthoritativelyComplete(world, curRid))
+                        {
+                            regionId = curRid;
+                            _baseRingDepth = 1;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (regionId < 0)
+            {
+                regionId = _planner.PickNextRegion(world, centre, _startAnchorPos, playerPos, _finishedRegions, out _baseRingDepth, excluded);
+            }
+
+            StartRegion(world, walker, brush, inventory, regionId);
+            _log.LogInfo($"Started on-foot Hex Cleanup mode (F6) at hex #{regionId}");
+        }
+
         public void EnsurePlan(MoonWorld world, MoonWalker walker, MoonBrush brush, MoonDustInventory inventory, bool keepExistingIfClose)
         {
             if (world == null || walker == null) return;
             Vector3 playerPos = walker.transform.position;
             Vector3 centre = world.transform.position;
             float radius = Vector3.Distance(playerPos, centre);
+
+            if (!_hexCleanupMode)
+            {
+                if (keepExistingIfClose && _spiralInitialized)
+                {
+                    ResetStuckState(playerPos);
+                    _spiralProgressAt = Time.unscaledTime;
+                    return;
+                }
+                StartFootSpiral(world, walker, brush, inventory);
+                return;
+            }
 
             bool hasActivePlan = _mode == SweepMode.Lanes ? _lanes.Count > 0 : _dustGrid.Count > 0;
             if (keepExistingIfClose && _currentRegionId >= 0 && hasActivePlan && !IsAuthoritativelyComplete(world, _currentRegionId))
@@ -354,12 +784,15 @@ namespace MoonAutoSweep
             }
             if (_beltRegions.Count == 0) return null;
             var copy = new HashSet<int>(_beltRegions);
-            try
+            if (_anchorLabel != "F7")
             {
-                int anchor = world.Regions.Find((_startAnchorPos - centre).normalized);
-                if (anchor >= 0) copy.Remove(anchor);
+                try
+                {
+                    int anchor = world.Regions.Find((_startAnchorPos - centre).normalized);
+                    if (anchor >= 0) copy.Remove(anchor);
+                }
+                catch { }
             }
-            catch { }
             return copy.Count > 0 ? copy : null;
         }
 
@@ -368,6 +801,11 @@ namespace MoonAutoSweep
             float now = Time.unscaledTime;
             if (walker != null) ResetStuckState(walker.transform.position);
             _lastObservedKg = inventory != null ? inventory.Kilograms : 0.0;
+            if (!_hexCleanupMode && _mode == SweepMode.Spiral)
+            {
+                _spiralProgressAt = now;
+                return;
+            }
             _bestWaypointDist = float.MaxValue;
             _laneProgressAt = now;
             _approachStartedAt = now;
@@ -381,14 +819,67 @@ namespace MoonAutoSweep
         {
             if (world == null || walker == null) return;
 
+            float now = Time.unscaledTime;
+            var liveMetrics = ResolveToolMetrics(world, brush, inventory);
+            LastToolMetrics = liveMetrics;
+
+            if (!_hexCleanupMode)
+            {
+                if (!_spiralInitialized)
+                {
+                    StartFootSpiral(world, walker, brush, inventory);
+                    if (!_spiralInitialized) return;
+                }
+
+                if (liveMetrics.ToolName != _plannedToolName || Mathf.Abs(liveMetrics.EffectiveWidth - _plannedBrushWidth) > 0.08f)
+                {
+                    _log.LogInfo($"Foot tool/width changed: {_plannedToolName}({_plannedBrushWidth:F2}m) -> {liveMetrics.ToolName}({liveMetrics.EffectiveWidth:F2}m), updating foot spiral");
+                    _plannedToolName = liveMetrics.ToolName;
+                    _plannedBrushWidth = liveMetrics.EffectiveWidth;
+                    _plannedCoreWidth = liveMetrics.CoreWidth;
+                    _lookAheadDist = Mathf.Clamp(liveMetrics.Reach * 0.55f, 1.8f, 3.5f);
+                    _spiralRowStep = GetFootSpiralRowStep(liveMetrics.EffectiveWidth);
+                    _spiralR0 = Mathf.Max(GetFootSpiralStartRadius(_spiralRowStep), _spiralCurrentR);
+                    _spiralStartAngle = _spiralStartAngle + _spiralDirSign * _spiralProgressRad;
+                    _spiralProgressRad = 0f;
+                    _spiralBestProgressRad = 0f;
+                    _spiralProgressAt = now;
+                }
+
+                try
+                {
+                    if (world.Regions != null)
+                    {
+                        int rid = world.Regions.Find((walker.transform.position - world.transform.position).normalized);
+                        if (rid >= 0) _currentRegionId = rid;
+                    }
+                }
+                catch { }
+
+                if (now >= _nextRegionCheckAt && _currentRegionId >= 0)
+                {
+                    _nextRegionCheckAt = now + 4.0f;
+                    try { world.QueueRegionCheck(_currentRegionId); } catch { }
+                }
+
+                if (inventory != null)
+                {
+                    double curKg = inventory.Kilograms;
+                    double delta = curKg - _lastObservedKg;
+                    if (delta > 0.0) _passCollectedKg += delta;
+                    _lastObservedKg = curKg;
+                }
+
+                TickFootSpiral(world, walker, brush, inventory, dt, now);
+                return;
+            }
+
             if (_currentRegionId < 0 || (_mode == SweepMode.Lanes && _lanes.Count == 0 && _dustGrid.Count == 0))
             {
                 EnsurePlan(world, walker, brush, inventory, keepExistingIfClose: false);
                 if (_lanes.Count == 0 && _dustGrid.Count == 0) return;
             }
 
-            var liveMetrics = ResolveToolMetrics(world, brush, inventory);
-            LastToolMetrics = liveMetrics;
             if (liveMetrics.ToolName != _plannedToolName || Mathf.Abs(liveMetrics.EffectiveWidth - _plannedBrushWidth) > 0.08f)
             {
                 _log.LogInfo($"Tool/width changed: {_plannedToolName}({_plannedBrushWidth:F2}m) -> {liveMetrics.ToolName}({liveMetrics.EffectiveWidth:F2}m, core={liveMetrics.CoreWidth:F2}m), replanning hex #{_currentRegionId}");
@@ -396,7 +887,6 @@ namespace MoonAutoSweep
                 return;
             }
 
-            float now = Time.unscaledTime;
             if (now >= _nextRegionCheckAt && _currentRegionId >= 0)
             {
                 _nextRegionCheckAt = now + 4.0f;
@@ -433,6 +923,260 @@ namespace MoonAutoSweep
             {
                 TickAimCleanup(world, walker, brush, inventory, dt, now);
             }
+        }
+
+        private void TickFootSpiral(MoonWorld world, MoonWalker walker, MoonBrush brush, MoonDustInventory inventory, float dt, float now)
+        {
+            Vector3 playerPos = walker.transform.position;
+            Vector3 centre = world.transform.position;
+            Vector3 pDir = (playerPos - centre).normalized;
+            Vector3 off = (pDir - _spiralCenterDir * Vector3.Dot(pDir, _spiralCenterDir)) * _spiralSphereRadius;
+            float u = Vector3.Dot(off, _spiralE1);
+            float v = Vector3.Dot(off, _spiralE2);
+            float rVeh = Mathf.Sqrt(u * u + v * v);
+            float phi = Mathf.Atan2(v, u);
+
+            if (!_spiralEntered)
+            {
+                if (rVeh < _spiralR0 - 0.5f)
+                {
+                    Vector3 entryTarget = SpiralWorldPos(world, _spiralR0, _spiralStartAngle, out _, out _);
+                    UpdateStuckRecovery(walker, playerPos, now);
+                    DriveTowards(world, walker, brush, entryTarget, sweep: true, dt: dt);
+                    return;
+                }
+
+                _spiralEntered = true;
+                _spiralStartAngle = phi;
+                _spiralProgressRad = 0f;
+                _spiralBestProgressRad = 0f;
+                _spiralProgressAt = now;
+
+                Vector3 tCCW = (-_spiralE1 * Mathf.Sin(phi) + _spiralE2 * Mathf.Cos(phi)).normalized;
+                _spiralDirSign = Vector3.Dot(walker.transform.forward, tCCW) >= 0f ? 1f : -1f;
+            }
+
+            float b = _spiralRowStep / (2f * Mathf.PI);
+            float curTheta = _spiralStartAngle + _spiralDirSign * _spiralProgressRad;
+            float rTarget = _spiralR0 + b * _spiralProgressRad;
+            Vector3 spiralPt = SpiralWorldPos(world, rTarget, curTheta, out _, out _);
+            float distToSpiralPt = Vector3.Distance(playerPos, spiralPt);
+
+            if (distToSpiralPt <= 8.0f && Mathf.Abs(rVeh - rTarget) <= 6.0f)
+            {
+                float delta = Mathf.DeltaAngle(curTheta * Mathf.Rad2Deg, phi * Mathf.Rad2Deg) * Mathf.Deg2Rad;
+                float fwdDelta = delta * _spiralDirSign;
+                if (fwdDelta > 0f && fwdDelta < 1.4f)
+                {
+                    _spiralProgressRad += fwdDelta;
+                    curTheta = _spiralStartAngle + _spiralDirSign * _spiralProgressRad;
+                    rTarget = _spiralR0 + b * _spiralProgressRad;
+                }
+            }
+
+            var excluded = BeltExclusion(world, centre);
+
+            bool IsArcSampleBlocked(float progressRad, out bool dirty)
+            {
+                dirty = false;
+                float th = _spiralStartAngle + _spiralDirSign * progressRad;
+                float rr = _spiralR0 + b * progressRad;
+                Vector3 wp = SpiralWorldPos(world, rr, th, out Vector3 sDir, out bool onStruct);
+                if (onStruct) return true;
+                try
+                {
+                    if (world.Regions != null)
+                    {
+                        int rid = world.Regions.Find(sDir);
+                        if (rid >= 0 && excluded != null && excluded.Contains(rid)) return true;
+                        if (rid >= 0 && IsAuthoritativelyComplete(world, rid))
+                        {
+                            dirty = false;
+                            return false;
+                        }
+                    }
+                }
+                catch { }
+                try { dirty = world.VisibleDustHeight(wp) > 0.003f; } catch { dirty = true; }
+                return false;
+            }
+
+            bool NeedSkipAhead(float baseProgRad)
+            {
+                float rr0 = _spiralR0 + b * baseProgRad;
+                float rad3m = 3.0f / Mathf.Max(rr0, 1.5f);
+                if (IsArcSampleBlocked(baseProgRad, out bool d0) || IsArcSampleBlocked(baseProgRad + rad3m, out _))
+                    return true;
+                if (d0) return false;
+                for (int s = 1; s <= 4; s++)
+                {
+                    float sRad = (s * 3.0f) / Mathf.Max(rr0, 1.5f);
+                    if (!IsArcSampleBlocked(baseProgRad + sRad, out bool ds) && ds)
+                        return false;
+                }
+                return true;
+            }
+
+            if (NeedSkipAhead(_spiralProgressRad))
+            {
+                float scanRad = _spiralProgressRad;
+                float scannedArc = 0f;
+                while (scannedArc < 160.0f)
+                {
+                    float rrScan = _spiralR0 + b * scanRad;
+                    float stepRad = 1.5f / Mathf.Max(rrScan, 1.5f);
+                    scanRad += stepRad;
+                    scannedArc += 1.5f;
+                    if (!IsArcSampleBlocked(scanRad, out bool dirtySample) && dirtySample)
+                    {
+                        _spiralProgressRad = scanRad;
+                        _spiralBestProgressRad = Mathf.Max(_spiralBestProgressRad, _spiralProgressRad);
+                        _spiralProgressAt = now;
+                        break;
+                    }
+                }
+                if (scannedArc >= 160.0f)
+                {
+                    _spiralProgressRad = scanRad;
+                }
+                curTheta = _spiralStartAngle + _spiralDirSign * _spiralProgressRad;
+                rTarget = _spiralR0 + b * _spiralProgressRad;
+            }
+
+            if (_spiralProgressRad > _spiralBestProgressRad + 0.05f)
+            {
+                _spiralBestProgressRad = _spiralProgressRad;
+                _spiralProgressAt = now;
+            }
+            else if (now - _spiralProgressAt > 7.0f)
+            {
+                _spiralProgressRad += Mathf.Clamp(3.0f / Mathf.Max(rTarget, 1.5f), 0.2f, 0.9f);
+                _spiralProgressAt = now;
+                curTheta = _spiralStartAngle + _spiralDirSign * _spiralProgressRad;
+                rTarget = _spiralR0 + b * _spiralProgressRad;
+            }
+
+            _spiralCurrentR = rTarget;
+            _spiralLoopCount = Mathf.FloorToInt(_spiralProgressRad / (2f * Mathf.PI)) + 1;
+            _baseRingDepth = _spiralLoopCount;
+            SaveFootSpiralCheckpoint(force: false);
+
+            spiralPt = SpiralWorldPos(world, rTarget, curTheta, out _, out _);
+            distToSpiralPt = Vector3.Distance(playerPos, spiralPt);
+
+            if (distToSpiralPt > 6.0f)
+            {
+                UpdateStuckRecovery(walker, playerPos, now);
+                DriveTowards(world, walker, brush, spiralPt, sweep: false, dt: dt);
+                return;
+            }
+
+            SetTestMode(walker, true, _log);
+
+            Vector3 sphereOff = playerPos - centre;
+            Vector3 sphereUp = sphereOff.sqrMagnitude > 1f ? sphereOff.normalized : walker.transform.up;
+            float cosT = Mathf.Cos(curTheta);
+            float sinT = Mathf.Sin(curTheta);
+            Vector3 rVec = _spiralE1 * cosT + _spiralE2 * sinT;
+            rVec -= sphereUp * Vector3.Dot(rVec, sphereUp);
+            rVec = rVec.sqrMagnitude > 0.0001f ? rVec.normalized : _spiralE1;
+
+            Vector3 tVec = (_spiralE1 * (-sinT) + _spiralE2 * cosT) * _spiralDirSign;
+            tVec -= sphereUp * Vector3.Dot(tVec, sphereUp);
+            tVec = tVec.sqrMagnitude > 0.0001f ? tVec.normalized : _spiralE2;
+
+            Vector3 spiralTangent = (rTarget * tVec + b * rVec).normalized;
+            float radialErr = rTarget - rVeh;
+            float radialCorrRad = Mathf.Clamp(Mathf.Atan2(2.2f * radialErr, 3.0f), -0.85f, 0.85f);
+            Vector3 desiredDir = (Mathf.Cos(radialCorrRad) * spiralTangent + Mathf.Sin(radialCorrRad) * rVec).normalized;
+
+            Vector3 moveDir = ComputeAvoidanceDirection(walker, desiredDir, sphereUp, 2.8f, out bool obstacleHit, out bool needJump);
+
+            float idealAhead = Mathf.Clamp(rTarget * 0.30f, 1.35f, 2.30f);
+            bool contact = brush != null && brush.HasTarget && (brush.BrushInContact || brush.Sweeping);
+            Vector3 eye = walker.viewCamera != null
+                ? walker.viewCamera.transform.position
+                : playerPos + sphereUp * walker.eyeOffset;
+            float curveLook = Mathf.Clamp(_lookAheadDist, 1.05f, Mathf.Max(1.05f, idealAhead));
+            float aimArcRad = _spiralProgressRad + curveLook / Mathf.Max(rTarget, 1.5f);
+            Vector3 aimCurvePt = SpiralWorldPos(world, _spiralR0 + b * aimArcRad, _spiralStartAngle + _spiralDirSign * aimArcRad, out _, out _);
+            Vector3 rawGroundTarget = !obstacleHit
+                ? aimCurvePt
+                : (playerPos + moveDir * _lookAheadDist);
+
+            _currentLockedAngle = 0f;
+            Vector3 look = ComputeSlopeAwareAim(world, centre, playerPos, eye, sphereUp, rawGroundTarget, moveDir, idealAhead, contact, dt);
+            walker.TestLook(look);
+            if (brush != null) { LockBrushAngle(brush, 0f); try { brush.TestSweep = true; } catch { } }
+
+            UpdateStuckRecovery(walker, playerPos, now);
+
+            if (!obstacleHit && now < _strafeUntil)
+            {
+                walker.TestMove = new Vector2(0.7f * _strafeDir, 0.7f);
+            }
+            else if (!contact && _noTargetTimer > 0.06f && !obstacleHit)
+            {
+                walker.TestMove = new Vector2(0f, 0.30f);
+            }
+            else
+            {
+                walker.TestMove = new Vector2(0f, 1f);
+            }
+            walker.TestJump = needJump || (now < _jumpUntil);
+        }
+
+        private Vector3 ComputeSlopeAwareAim(
+            MoonWorld world,
+            Vector3 worldCentre,
+            Vector3 playerPos,
+            Vector3 eye,
+            Vector3 sphereUp,
+            Vector3 targetGroundPt,
+            Vector3 moveDir,
+            float idealAhead,
+            bool contact,
+            float dt)
+        {
+            if (contact)
+            {
+                _noTargetTimer = 0f;
+                _lookAheadDist = Mathf.MoveTowards(_lookAheadDist, idealAhead, dt * 3.0f);
+                _pitchBias = Mathf.MoveTowards(_pitchBias, 0.0f, dt * 3.0f);
+            }
+            else
+            {
+                _noTargetTimer += dt;
+                float scanT = Mathf.PingPong(_noTargetTimer * 3.2f, 1.0f);
+                _lookAheadDist = Mathf.Lerp(1.05f, Mathf.Max(2.4f, idealAhead + 0.5f), scanT);
+                _pitchBias = Mathf.Lerp(0.0f, 0.38f, scanT);
+            }
+
+            Vector3 groundAim = ProbeSurfaceAt(world, worldCentre, targetGroundPt, playerPos);
+            float slopeDy = Vector3.Dot(groundAim - playerPos, sphereUp);
+            if (slopeDy < -0.20f)
+            {
+                float pullAhead = Mathf.Clamp(idealAhead + slopeDy * 0.75f, 1.05f, idealAhead);
+                groundAim = ProbeSurfaceAhead(world, worldCentre, playerPos, moveDir, pullAhead);
+            }
+
+            float maxAimDist = Mathf.Max(2.5f, LastToolMetrics.Reach * 0.82f);
+            if (Vector3.Distance(eye, groundAim) > maxAimDist)
+            {
+                float safePull = Mathf.Clamp(LastToolMetrics.Reach * 0.50f, 1.1f, idealAhead);
+                groundAim = ProbeSurfaceAhead(world, worldCentre, playerPos, moveDir, safePull);
+            }
+
+            if (!contact && _noTargetTimer > 0.05f)
+            {
+                groundAim = ProbeSurfaceAhead(world, worldCentre, playerPos, moveDir, _lookAheadDist);
+            }
+
+            Vector3 aimVec = groundAim - eye;
+            if (aimVec.sqrMagnitude < 0.0001f) aimVec = moveDir - sphereUp * 0.7f;
+            else aimVec.Normalize();
+
+            return _pitchBias > 0.001f ? (aimVec - sphereUp * _pitchBias).normalized : aimVec;
         }
 
         private void TickLane(MoonWorld world, MoonWalker walker, MoonBrush brush, MoonDustInventory inventory, float dt, float now)
@@ -534,45 +1278,18 @@ namespace MoonAutoSweep
             Vector3 moveDir = ComputeAvoidanceDirection(walker, flatToSteer, up, Mathf.Max(2.8f, distToSteer), out bool obstacleHit, out bool needJump);
 
             bool contact = brush != null && brush.HasTarget && (brush.BrushInContact || brush.Sweeping);
-            if (!contact)
-            {
-                _noTargetTimer += dt;
-                if (_noTargetTimer > 0.15f)
-                {
-                    _lookAheadDist = Mathf.Max(0.65f, _lookAheadDist - dt * 2.2f);
-                    _pitchBias = Mathf.Min(0.85f, _pitchBias + dt * 1.2f);
-                }
-            }
-            else
-            {
-                _noTargetTimer = 0f;
-                _lookAheadDist = Mathf.MoveTowards(_lookAheadDist, idealAhead, dt * 1.2f);
-                _pitchBias = Mathf.MoveTowards(_pitchBias, 0.0f, dt * 1.2f);
-            }
-
             Vector3 eye = walker.viewCamera != null
                 ? walker.viewCamera.transform.position
                 : playerPos + up * walker.eyeOffset;
             Vector3 worldCentre = world != null ? world.transform.position : Vector3.zero;
 
-            Vector3 groundAim;
-            if (!obstacleHit)
-            {
-                float aimAlong = Mathf.Clamp(Mathf.Min(_laneBrushSweptTo + 1.6f, along + _lookAheadDist), 0f, laneLen);
-                Vector3 laneAim = _activeLaneStart + laneDir * aimAlong;
-                groundAim = ProbeSurfaceAt(world, worldCentre, laneAim, playerPos);
-            }
-            else
-            {
-                groundAim = ProbeSurfaceAhead(world, worldCentre, playerPos, moveDir, _lookAheadDist);
-            }
-
-            Vector3 aimVec = groundAim - eye;
-            if (aimVec.sqrMagnitude < 0.0001f) aimVec = moveDir - up * 0.7f;
-            else aimVec.Normalize();
+            float aimAlong = Mathf.Clamp(Mathf.Min(_laneBrushSweptTo + 1.6f, along + Mathf.Clamp(_lookAheadDist, 1.05f, idealAhead)), 0f, laneLen);
+            Vector3 rawLaneTarget = !obstacleHit
+                ? (_activeLaneStart + laneDir * aimAlong)
+                : (playerPos + moveDir * _lookAheadDist);
 
             _currentLockedAngle = 0f;
-            Vector3 look = _pitchBias > 0.001f ? (aimVec - up * _pitchBias).normalized : aimVec;
+            Vector3 look = ComputeSlopeAwareAim(world, worldCentre, playerPos, eye, up, rawLaneTarget, moveDir, idealAhead, contact, dt);
             walker.TestLook(look);
             if (brush != null) { LockBrushAngle(brush, 0f); try { brush.TestSweep = true; } catch { } }
 
@@ -581,6 +1298,10 @@ namespace MoonAutoSweep
             if (!obstacleHit && now < _strafeUntil)
             {
                 walker.TestMove = new Vector2(0.7f * _strafeDir, 0.7f);
+            }
+            else if (!contact && _noTargetTimer > 0.06f && !obstacleHit)
+            {
+                walker.TestMove = new Vector2(0f, 0.30f);
             }
             else
             {
@@ -878,7 +1599,7 @@ namespace MoonAutoSweep
 
                 Vector3 look = _pitchBias > 0.001f ? (aimVec - up * _pitchBias).normalized : aimVec;
                 walker.TestLook(look);
-                if (brush != null) { try { brush.TestSweep = true; } catch { } }
+                if (brush != null) { LockBrushAngle(brush, 0f); try { brush.TestSweep = true; } catch { } }
             }
             else
             {

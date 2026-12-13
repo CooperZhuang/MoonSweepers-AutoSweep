@@ -11,7 +11,7 @@ using UnityEngine.InputSystem.Controls;
 
 namespace MoonAutoSweep
 {
-    [BepInPlugin("cooper.moon.autosweep", "Moon Auto Sweep", "0.24.1")]
+    [BepInPlugin("cooper.moon.autosweep", "Moon Auto Sweep", "0.26.3")]
     public class Plugin : BasePlugin
     {
         internal static ManualLogSource LogS;
@@ -19,13 +19,13 @@ namespace MoonAutoSweep
         public override void Load()
         {
             LogS = Log;
-            LogS.LogInfo("Moon Auto Sweep 0.24.1 loading");
+            LogS.LogInfo("Moon Auto Sweep 0.26.3 loading");
             var go = new GameObject("MoonAutoSweep");
             GameObject.DontDestroyOnLoad(go);
             try { ClassInjector.RegisterTypeInIl2Cpp<AutoSweeper>(); }
             catch (Exception e) { LogS.LogError("ClassInjector: " + e); }
             go.AddComponent<AutoSweeper>();
-            LogS.LogInfo("Moon Auto Sweep 0.24.1 loaded");
+            LogS.LogInfo("Moon Auto Sweep 0.26.3 loaded");
         }
     }
 
@@ -63,13 +63,16 @@ namespace MoonAutoSweep
         private Vector3 _lastDbgPos;
         private int _frame;
 
-        private const string IdleHudText = "AutoSweep [F8]: OFF (F8续扫 / Shift+F8重开)  |  F7: 寻115m满灰大区  |  F9: 卸灰返程";
+        private const string IdleHudText = "AutoSweep [F8]: OFF (F8续扫 / Shift+F8重开)  |  F6: 步行逐格查漏  |  F7: 寻大区  |  F9: 卸灰";
         private string _hudStatus = IdleHudText;
         private GUIStyle _hudStyle;
         private GUIStyle _hudBgStyle;
         private const bool AutoTestTrip = false;
         private float _autoTripAt = -1f;
         private bool _autoTripDone;
+        private bool _pendingMapToggleCheck;
+        private int _mapStateBeforeM;
+        private MoonMapScreen _cachedMapScreen;
 
         private static ManualLogSource L => Plugin.LogS;
 
@@ -86,6 +89,7 @@ namespace MoonAutoSweep
         private void OnDisable()
         {
             _vehicle?.SaveSpiralCheckpoint(force: true);
+            _sweep?.SaveFootSpiralCheckpoint(force: true);
             _running = false;
             SweepController.ReleaseControls(_walker, _brush, L);
             VehicleController.ReleaseControls(ActiveVehicle);
@@ -94,9 +98,38 @@ namespace MoonAutoSweep
         private void OnDestroy()
         {
             _vehicle?.SaveSpiralCheckpoint(force: true);
+            _sweep?.SaveFootSpiralCheckpoint(force: true);
             _running = false;
             SweepController.ReleaseControls(_walker, _brush, L);
             VehicleController.ReleaseControls(ActiveVehicle);
+        }
+
+        private int GetMapViewState()
+        {
+            try
+            {
+                if (_cachedMapScreen == null)
+                {
+                    _cachedMapScreen = UnityEngine.Object.FindObjectOfType<MoonMapScreen>();
+                }
+                if (_cachedMapScreen != null && (_cachedMapScreen.IsOpen || _cachedMapScreen.opening))
+                {
+                    return 3;
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (_walker != null)
+                {
+                    if (_walker.Survey) return 2;
+                    if (_walker.Overview) return 1;
+                }
+            }
+            catch { }
+
+            return 0;
         }
 
         private void Update()
@@ -105,6 +138,19 @@ namespace MoonAutoSweep
             try
             {
                 EnsureControllers();
+                if (_pendingMapToggleCheck)
+                {
+                    _pendingMapToggleCheck = false;
+                    if (GetMapViewState() == _mapStateBeforeM && _walker != null)
+                    {
+                        try
+                        {
+                            _walker.CycleMapView();
+                            L.LogInfo($"Forwarded M key to CycleMapView (state {_mapStateBeforeM} -> {GetMapViewState()})");
+                        }
+                        catch { }
+                    }
+                }
                 HandleHotkeys();
 
                 if (!ResolveWorldRefs())
@@ -249,6 +295,7 @@ namespace MoonAutoSweep
                 if (_running)
                 {
                     _vehicle?.SaveSpiralCheckpoint(force: true);
+                    _sweep?.SaveFootSpiralCheckpoint(force: true);
                     _running = false;
                     _tripActive = false;
                     _vehTripActive = false;
@@ -288,14 +335,57 @@ namespace MoonAutoSweep
                     }
                     else
                     {
-                        _vehicle.SetStartAnchor(startPos);
-                        _sweep.SetStartAnchor(startPos);
-                        if (!DeliveryController.ShouldEnter(_inventory, _canister))
+                        if (!forceFresh && _sweep.TryResumeFootSpiralCheckpoint(_world, _walker, _brush, _inventory))
                         {
-                            _sweep.EnsurePlan(_world, _walker, _brush, _inventory, keepExistingIfClose: false);
+                            L.LogInfo("auto-run=True (F8 foot spiral resume)");
                         }
-                        L.LogInfo($"auto-run=True (F8) anchor=({startPos.x:F1},{startPos.y:F1},{startPos.z:F1})");
+                        else
+                        {
+                            _sweep.SetStartAnchor(startPos);
+                            if (!DeliveryController.ShouldEnter(_inventory, _canister))
+                            {
+                                _sweep.StartFootSpiral(_world, _walker, _brush, _inventory);
+                            }
+                            L.LogInfo($"auto-run=True (F8 foot spiral fresh) anchor=({startPos.x:F1},{startPos.y:F1},{startPos.z:F1})");
+                        }
                     }
+                }
+            }
+
+            if (kb.f6Key.wasPressedThisFrame)
+            {
+                if (!ResolveWorldRefs())
+                {
+                    L.LogWarning("F6 pressed but player walker not resolved yet");
+                    return;
+                }
+                var veh = ActiveVehicle;
+                if (veh != null)
+                {
+                    L.LogWarning("F6 is for on-foot hex cleanup; dismount vehicle first");
+                }
+                else if (_running && _sweep.IsHexCleanupMode)
+                {
+                    _running = false;
+                    _tripActive = false;
+                    _vehTripActive = false;
+                    _delivery.Reset();
+                    SweepController.ReleaseControls(_walker, _brush, L);
+                    _hudStatus = IdleHudText;
+                    L.LogInfo("auto-run=False (F6)");
+                }
+                else
+                {
+                    _running = true;
+                    _tripActive = false;
+                    _vehTripActive = false;
+                    _delivery.Reset();
+                    _wasMounted = false;
+                    _interruptGraceUntil = Time.unscaledTime + 0.30f;
+                    _nextDbgAt = Time.unscaledTime + 2.0f;
+                    _lastDbgPos = _walker.transform.position;
+                    _sweep.StartHexCleanupMode(_world, _walker, _brush, _inventory);
+                    L.LogInfo("F6: on-foot Hex Cleanup mode started");
                 }
             }
 
@@ -325,10 +415,20 @@ namespace MoonAutoSweep
                     _lastDbgPos = _walker.transform.position;
                     if (!DeliveryController.ShouldEnter(_inventory, _canister))
                     {
-                        _sweep.EnsurePlan(_world, _walker, _brush, _inventory, keepExistingIfClose: false);
+                        _sweep.JumpToBestOpenSpiral(_world, _walker, _brush, _inventory);
                     }
-                    L.LogInfo("F7 pressed on foot");
+                    else
+                    {
+                        _sweep.SetStartAnchor(_walker.transform.position);
+                        L.LogInfo("F7 on foot: delivering full inventory first");
+                    }
                 }
+            }
+
+            if (_running && ActiveVehicle == null && kb.mKey.wasPressedThisFrame)
+            {
+                _mapStateBeforeM = GetMapViewState();
+                _pendingMapToggleCheck = true;
             }
 
             if (kb.f9Key.wasPressedThisFrame)
@@ -715,6 +815,7 @@ namespace MoonAutoSweep
         private void OnApplicationQuit()
         {
             _vehicle?.SaveSpiralCheckpoint(force: true);
+            _sweep?.SaveFootSpiralCheckpoint(force: true);
         }
 
         private void UpdateActiveHud()
@@ -774,7 +875,8 @@ namespace MoonAutoSweep
             }
             else
             {
-                _hudStatus = $"AutoSweep [F8]: SWEEP Hex #{_sweep.CurrentRegionId} (F8+{_sweep.BaseRingDepth}) {_sweep.ModeLabel} | W={_sweep.PlannedBrushWidth:F1}m | {kg:F2}/{cap:F1}kg";
+                string keyTag = _sweep.IsHexCleanupMode ? "F6" : "F8";
+                _hudStatus = $"AutoSweep [{keyTag}]: FOOT Hex #{_sweep.CurrentRegionId} ({_sweep.AnchorShortTag} {_sweep.ModeLabel}) | W={_sweep.PlannedBrushWidth:F1}m | {kg:F2}/{cap:F1}kg";
             }
         }
 

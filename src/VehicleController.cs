@@ -1841,7 +1841,7 @@ namespace MoonAutoSweep
             return 3;
         }
 
-        private bool PickBestOpenSpiralCenter(MoonWorld world, Vector3 refPos, int targetRings, out Vector3 bestCenter, out int bestOpenCount, out int bestTotalCount, out float bestDirtyRatio, out int chosenRings)
+        internal static bool PickBestOpenSpiralCenter(MoonWorld world, Vector3 refPos, int targetRings, out Vector3 bestCenter, out int bestOpenCount, out int bestTotalCount, out float bestDirtyRatio, out int chosenRings)
         {
             bestCenter = refPos;
             bestOpenCount = 0;
